@@ -1,0 +1,179 @@
+# Session Video Pipeline
+
+Turns recorded conference sessions into slide decks and notes. The recordings show the slide large, with the speaker in a small
+picture-in-picture inset and, at times, a camera shot of the stage only. One video usually holds a whole session: several talks by
+different speakers, with the chair's introductions, Q&A and sometimes a panel.
+
+For every talk in a video the pipeline writes:
+
+- **`NN_Speaker_Title.pdf`**: the talk's slides. Only the slide area is kept (no speaker inset, no stage shots), one page per slide in
+  its final build state. Laser-pointer and cursor movements do not create new pages and are removed from the page image. A slide the speaker
+  returns to appears once.
+- **`NN_Speaker_Title.md`**: front matter, executive summary, the published abstract (when the abstract book has the talk), the speaker's
+  introduction, then per slide the slide content (text, figure description, key point, read by the vision model) and **what was said**
+  about it (a summary of the transcript while the slide was shown), then the Q&A and the key takeaways.
+
+And per session:
+
+- **`00_Session_Overview.md`**: session title, chairs, a table of the talks (time, speaker, title, slides, abstract number, note
+  completeness, transcript confidence, links to the notes), the moderation summaries, and a short summary of the panel discussion with
+  a link to its note.
+- **`NN_Panel_discussion_<session>.md`** (only when the session has a panel): the panelists with their affiliation, a link to their talk
+  and a few sentences on it, so the discussion reads on its own; a summary of the discussion; every question with who asked and who
+  answered.
+- **`transcript.md`**: the full transcript with a time stamp about every 30 seconds.
+
+Everything else (talk segmentation, slide readings, transcripts, voice prints, the note checks, contact sheets) stays in the work cache
+(`output_videos/_work/<Day>/<session>/`), so the session folder holds only the notes, their PDFs and the transcript.
+
+## Quick Start
+
+```bash
+conda activate ds_env
+pip install faster-whisper imageio-ffmpeg     # once
+
+# all session videos (Day1, Day2, ... sub-folders), with the abstract book
+python video_pipeline.py --input "C:\...\ENA 2026\Presentations" --recursive ^
+    --abstract-book "C:\...\ENA 2026\ENA 2026_Abstract Book.pdf"
+
+# one video, with contact sheets of the detected slides for a visual check
+python video_pipeline.py --input "C:\...\Presentations" --single "C:\...\Presentations\Day2\Plenary Session 3 ....mp4" ^
+    --abstract-book "C:\...\ENA 2026_Abstract Book.pdf" --debug
+```
+
+Output goes to `output_videos/<Day>/<Session>/`. Give `--input` together with `--single` so the day folder is kept in the output path.
+
+## Command-Line Interface
+
+| Flag | Description |
+|------|-------------|
+| `--input` | Folder with session videos (or one video) |
+| `--single` | Process one video |
+| `--output` | Output folder (default `output_videos`) |
+| `--abstract-book` | Abstract book PDF. Used to name the talks, help the speech recogniser spell drug and author names, and add the abstract to each matched talk |
+| `--recursive` | Also look in sub-folders |
+| `--whisper-model` | `small` (default, about 1/4 to 1/3 of real time on a laptop CPU) or `medium` (more accurate, about 3x slower); also `tiny`, `base`, `large-v3` |
+| `--sample-fps` | Frames per second sampled for slide detection (default 1) |
+| `--reuse-segments` | Reuse the cached talk segmentation when rebuilding the notes after a pipeline change (skips the talk-finding calls) |
+| `--no-skip` | Redo videos that already have a session overview |
+| `--debug` | Also write `debug_slides_N.jpg` contact sheets to the work cache (every detected slide with its time and talk number) |
+
+## How It Works
+
+Every stage caches its result in `output_videos/_work/<Day>/<Session>/`, so an interrupted run resumes where it stopped and a later stage
+can be redone without the earlier ones.
+
+| Stage | What happens | Time for a 90 min session |
+|---|---|---|
+| 1. Sample | One sequential ffmpeg pass decodes a small grey thumbnail per second | about 6 min (the file is read once; on a SharePoint-synced folder this also downloads it) |
+| 2. Layout | The slide area and the speaker inset are found (see below) | seconds |
+| 3. Slides | Slide segmentation and full-resolution page images | 1 to 3 min |
+| 4. Transcript | faster-whisper on the CPU, voice-activity filtered, with word time stamps; the session's drug codes and author names, and the terms on the slides shown in each 3 minute stretch, are given as vocabulary | about 25 to 35 min with `small` |
+| 5. Talks | One model call splits the session into moderation, talks, Q&A and panel parts, with speaker, title and abstract number; a second places each boundary on the change of speaker; the presenter's voice then checks each talk start | 3 to 6 min |
+| 6. Read | One vision call per slide: the slide image plus what was said while it was shown (dense slides enlarged, plain slides on the summary model) | 3 to 6 min |
+| 7. Write | Intro, Q&A and moderation summaries, executive summary per talk, PDFs and notes | 1 to 3 min |
+
+### Layout
+
+- The recording's own frame (the borders of the slide area and of the inset, the conference banner) consists of lines that are present in
+  almost every frame. A camera shot of the stage hides them, so frames that lack them are not slide frames.
+- The speaker inset is where the picture changes in most consecutive frames (a talking head), snapped to its border lines.
+- The slide area is the largest region whose picture varies across frames (slides change there), outside the inset, snapped to its border
+  lines and corrected to a 16:9 or 4:3 shape.
+- When the inset sits on top of a full-screen slide, it is painted over with the slide's background colour on the page images (what it
+  hides cannot be recovered).
+
+### Slides
+
+- Consecutive frames whose slide area does not change, apart from a small moving spot (laser pointer, cursor), form one stable picture.
+- A picture that keeps the edges of the previous one and adds to them is a **build step**: the slide continues, and its page image moves
+  to the fuller picture. The old content must also stay as it was: two tables or charts in the same template share most of their edges,
+  but the numbers in them change in place, so they are two slides.
+- A picture that matches an earlier slide is a **return** to it: the time is added to that slide and no page is added.
+- Pictures shown for under 2 seconds (transitions) are skipped, and blank screens are dropped. A slide with a moving part (an embedded video
+  or animation) still gives one page.
+- The page image is the per-pixel median of the slide's last stable frames at full resolution, which removes a laser dot that moves between them.
+- A slide with an embedded video or animation (moving for at least 8 seconds and a quarter of its time) also keeps up to 3 **key frames**,
+  chosen to differ most from each other. They follow the slide in the PDF and are sent with it to the vision call.
+
+### Transcript vocabulary
+
+The speech model gets a prompt with the session's drug codes and author names (from the abstract book) and, for each 3 minute stretch,
+the codes, gene names and drug names printed on the slides shown in it. Words found on many slides (footers, logos) and long words in
+capitals (headings) are left out. A stretch that still comes out broken (a line mostly in capitals, a word repeated three times) is
+recognised again without the slide terms.
+
+### What was said
+
+The speech for a slide is the transcript while the slide was on screen (all its visits), cut at sentence ends using the word time
+stamps (a sentence belongs to the slide on screen when it starts, so a sentence begun just before a slide change goes to the new slide),
+and extended into a short camera shot right after it.
+The vision call reads the slide and summarises that speech in the same reply ("SPOKEN"), so the summary can refer to what the slide shows.
+"What was said" keeps every fact the speaker added beyond the slide: each number, sample size, dose, comparison, drug, trial, reason,
+caveat and opinion, spelled as the slide spells it.
+
+- **Dense slides** (over 180 OCR words) are sent enlarged (2576 px) so their small print can be read. The numbers the OCR text holds
+  that the reading lacks are listed in the cache (`ocr_numbers_missing`) for checking; they are mostly axis ticks and OCR misreads.
+- **Plain slides** (under 40 words, a plain background: disclosures, section slides) are read by the summary model.
+- The instructions are sent as a cached system prompt, so they are paid for in full once per session.
+It leaves out what repeats on every slide (conference banner, society logos, slide numbers), and gives disclosure and acknowledgement
+slides one summarising line instead of the full list of companies or names.
+Speech before a talk's first slide is summarised as its **Introduction**, and the Q&A part after it as its **Q&A**. These text summaries
+(and the moderation and panel summaries) use the smaller summary model (`SUMMARY_MODEL`, Haiku by default) and get the chairs' and speakers'
+names from the talk segmentation, so that names the transcript mishears are spelled right. The Q&A, panel and moderation text is
+labelled by voice (each sentence's speaker matched to the presenters' voice prints, the chair, or "another speaker"), so the Q&A comes as
+question and answer pairs with who asked and who answered. A slide shown while the chair speaks (a session
+agenda, a sponsor slide) is listed in the session overview, not in a talk.
+
+### Abstract book
+
+The abstract book is parsed once (cached as `output_videos/abstract_index.json`) using the PDF's fonts: bold header, kind, title; plain
+authors; italic affiliations. The session in each video's file name is matched to the book's session headings ("Plenary Session 3 ..."
+to "Plenary Session 3: Proffered Papers: Clinical Trials"). For ENA 2026 the book holds the proffered papers and late-breaking abstracts
+of Plenary Sessions 1, 2, 3, 6 and 7. Workshops, lectures and invited talks have no abstract in the book: those talks are named from their
+title slide and the chair's introduction alone, and their notes say `abstract_number: none`. For those talks the speaker, affiliation,
+title and co-authors are read from the title slide reading by the summary model.
+
+### Quality
+
+Each talk note records two checks in its front matter (also columns in the session overview), kept apart so that a weak transcript is
+not blamed on the note:
+
+- **`note_completeness`**: after the note is written, the summary model reads it next to the talk's transcript, lists the key points
+  of what was said (findings, numbers, arguments, examples, recommendations, conclusions) and checks each against the note. Misheard
+  words are judged by meaning ("CTA4" is CTLA-4), slide text the speaker never talked about is not counted, and it works for a talk on
+  any subject. **`unsupported_statements`** counts statements in the note that neither the speech nor the slides support. The missed
+  points and the unsupported statements are listed in `quality.json` in the work cache. The check costs about one cent per talk.
+- **`transcript_confidence`**: the speech recogniser's mean confidence in the words of the talk (0 to 1). A low value means poor audio,
+  a strong accent or crosstalk.
+
+## Finding the talks
+
+The talks are found automatically in three steps:
+
+1. One model call reads the slide list, the no-slide stretches, the transcript (in 30 second lines) and the session's abstracts, and
+   splits the session into moderation, talk, Q&A and panel parts.
+2. A second call looks at the transcript's own lines around every change of part and moves each boundary to the line where the new
+   speaker starts: a talk begins with the presenter's first words, and the chair's thanks and introduction of the next speaker become a
+   short moderation part of their own. A title slide that goes up while the chair is still speaking opens the talk.
+3. The presenter's voice checks each talk start. A local speaker model (WeSpeaker ResNet34, run on the CPU) makes a voice print of every
+   transcript line. The presenter's print is taken from the middle of the talk, the chair's from the moderation parts. The talk then
+   starts where the presenter's voice begins and holds, even when the title slide is not up yet or the chair and the presenter share one
+   transcript line (the line is then read in half-second windows). Voice prints are cached as `voices.npy`; this step adds 3 to 5
+   minutes of CPU time per session.
+
+## Privacy and cost
+
+- Speech recognition and the voice prints run locally; the audio never leaves the machine. The speech model and the speaker model are
+  downloaded once from Hugging Face on first use.
+- The model service receives the slide images, the transcript text and the abstracts: roughly one call per slide plus a few per talk.
+
+## Known Limitations
+
+- The transcript is automatic: names and drug codes may be misspelled. The vision reading uses the slide's spelling, and the abstract
+  vocabulary helps, but "What was said" can still carry a misheard word.
+- Text under an inset that overlaps the slide cannot be recovered.
+- A slide whose content changes completely within one build (rather than adding to it) counts as a new slide.
+- Slides that look very much alike (a series of the same chart with only a few values changed) may be merged into one page when their
+  edges agree to over 92% and under 30% of the old ink changed.
+- Talk boundaries depend on the model reading the transcript and on the presenter's voice check.

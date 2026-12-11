@@ -1,0 +1,320 @@
+"""Tests of the video helpers on synthetic recordings: a slide area beside a speaker inset, with laser dots, build steps, slide changes,
+revisits and camera shots. No video file, ffmpeg or model is needed.
+
+Run: python -m pytest tests/test_video_utils.py -v
+"""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+cv2 = pytest.importorskip("cv2")
+
+import video_utils as vu  # noqa: E402
+
+W, H = vu.THUMB_W, vu.THUMB_H
+SLIDE = (90, 30, 314, 156)          # x0, y0, x1, y1 of the slide area in the thumbnail
+PIP = (8, 30, 80, 80)               # the speaker inset
+
+
+def background(rng):
+    img = np.full((H, W), 170, np.uint8)
+    cv2.rectangle(img, (0, 0), (W - 1, 18), 250, -1)                          # banner
+    cv2.putText(img, "CONF 2026", (4, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.35, 30, 1)
+    cv2.rectangle(img, (SLIDE[0] - 1, SLIDE[1] - 1), (SLIDE[2], SLIDE[3]), 40, 1)  # slide frame line
+    cv2.rectangle(img, (PIP[0] - 1, PIP[1] - 1), (PIP[2], PIP[3]), 40, 1)          # inset frame line
+    return img
+
+
+def slide_content(kind: int, bullets: int = 3) -> np.ndarray:
+    """A slide picture: a title line and `bullets` text lines, laid out differently for each kind."""
+    w, h = SLIDE[2] - SLIDE[0], SLIDE[3] - SLIDE[1]
+    img = np.full((h, w), 255, np.uint8)
+    cv2.putText(img, f"Title of slide {kind}", (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, 0, 1)
+    for b in range(bullets):
+        y = 34 + 18 * b
+        cv2.putText(img, f"- point {kind}.{b} {'x' * (kind % 4 + 3)}", (10 + 7 * (kind % 3), y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, 0, 1)
+    cv2.rectangle(img, (w - 70 + 5 * (kind % 4), 40), (w - 10, 40 + 12 * (kind % 5 + 2)), 60, 2)
+    return img
+
+
+def frame(rng, kind=None, bullets=3, laser=None, t=0):
+    img = background(rng)
+    if kind is not None:
+        img[SLIDE[1]:SLIDE[3], SLIDE[0]:SLIDE[2]] = slide_content(kind, bullets)
+    # a moving head in the inset
+    cx = PIP[0] + 36 + int(6 * np.sin(t / 2.0))
+    img[PIP[1]:PIP[3], PIP[0]:PIP[2]] = 90
+    cv2.circle(img, (cx, PIP[1] + 22 + int(3 * np.cos(t / 3.0))), 12, 200, -1)
+    if laser is not None:
+        cv2.circle(img, laser, 2, 0, -1)
+    noise = rng.integers(-2, 3, img.shape)
+    return np.clip(img.astype(int) + noise, 0, 255).astype(np.uint8)
+
+
+def camera_shot(rng, t):
+    img = np.full((H, W), 60, np.uint8)
+    cv2.rectangle(img, (120 + int(10 * np.sin(t)), 60), (170, 170), 140, -1)
+    cv2.circle(img, (145 + int(10 * np.sin(t)), 50), 14, 190, -1)
+    return np.clip(img.astype(int) + rng.integers(-6, 7, img.shape), 0, 255).astype(np.uint8)
+
+
+def build(script):
+    """script: list of (seconds, spec) where spec is a dict for frame() or 'camera'. Returns (thumbs, times) at 1 fps."""
+    rng = np.random.default_rng(0)
+    frames, t = [], 0
+    for seconds, spec in script:
+        for _ in range(seconds):
+            if spec == 'camera':
+                frames.append(camera_shot(rng, t))
+            else:
+                spec = dict(spec)
+                laser = spec.pop('laser_path', None)
+                if laser:
+                    spec['laser'] = (SLIDE[0] + 20 + (t * 7) % 180, SLIDE[1] + 30 + (t * 3) % 80)
+                frames.append(frame(rng, t=t, **spec))
+            t += 1
+    thumbs = np.stack(frames)
+    return thumbs, (np.arange(len(thumbs)) + 0.5)
+
+
+def run(script):
+    thumbs, times = build(script)
+    layout, is_layout = vu.detect_layout(thumbs)
+    assert layout is not None
+    crops, usable = vu.crop_slide(thumbs, layout)
+    return layout, is_layout, vu.segment_slides(crops, usable, times, is_layout)
+
+
+def test_layout_finds_slide_and_inset():
+    layout, is_layout, _ = run([(40, {'kind': 1}), (40, {'kind': 2}), (40, {'kind': 3})])
+    x0, y0, x1, y1 = layout.px(layout.slide, W, H)
+    assert abs(x0 - SLIDE[0]) <= 4 and abs(x1 - SLIDE[2]) <= 4
+    assert abs(y0 - SLIDE[1]) <= 6 and abs(y1 - SLIDE[3]) <= 6
+    assert layout.pip is not None
+    px0, py0, px1, py1 = layout.px(layout.pip, W, H)
+    assert px0 < PIP[0] + 20 and px1 > PIP[2] - 20 and not layout.pip_overlaps_slide
+
+
+def test_laser_pointer_does_not_make_new_slides():
+    _, _, slides = run([(30, {'kind': 1}), (60, {'kind': 2, 'laser_path': True}), (30, {'kind': 3})])
+    assert len(slides) == 3
+
+
+def test_build_steps_collapse_to_final_state():
+    _, _, slides = run([(30, {'kind': 1}), (20, {'kind': 2, 'bullets': 1}), (20, {'kind': 2, 'bullets': 2}),
+                        (20, {'kind': 2, 'bullets': 3}), (30, {'kind': 3})])
+    assert len(slides) == 3
+    built = slides[1]
+    assert built.builds >= 1
+    assert built.final_times[-1] > 30 + 40          # the page image is taken from the last build step
+
+
+def test_slide_change_starts_new_slide():
+    _, _, slides = run([(25, {'kind': k}) for k in range(1, 6)])
+    assert len(slides) == 5
+    starts = [s.start for s in slides]
+    assert starts == sorted(starts)
+
+
+def test_revisit_is_merged_into_earlier_slide():
+    _, _, slides = run([(30, {'kind': 1}), (30, {'kind': 2}), (20, {'kind': 1}), (30, {'kind': 3})])
+    assert len(slides) == 3
+    assert len(slides[0].visits) == 2
+
+
+def test_camera_shots_give_no_slides():
+    _, is_layout, slides = run([(30, 'camera'), (40, {'kind': 1}), (30, 'camera'), (40, {'kind': 2}), (20, 'camera')])
+    assert len(slides) == 2
+    assert not is_layout[:25].any()
+
+
+def test_slide_image_paints_over_overlapping_inset():
+    layout = vu.Layout(slide=(0.0, 0.0, 1.0, 1.0), pip=(0.8, 0.0, 1.0, 0.2), pip_overlaps_slide=True)
+    img = np.full((100, 200, 3), 250, np.uint8)
+    img[0:20, 160:200] = 10                           # the inset
+    out = np.asarray(vu.slide_image(img, layout))
+    assert out[5:15, 170:195].mean() > 200
+
+
+def test_text_between_and_fmt_time():
+    segs = [{'start': 0, 'end': 4, 'text': 'a'}, {'start': 4, 'end': 10, 'text': 'b'}, {'start': 10, 'end': 12, 'text': 'c'}]
+    assert vu.text_between(segs, 3, 11.5) == 'b c'
+    assert vu.fmt_time(65) == '1:05' and vu.fmt_time(3725) == '1:02:05'
+
+
+def table_slide(rows_seed: int) -> np.ndarray:
+    """A table slide: the same title bar and grid, with different numbers in the cells for each seed."""
+    w, h = SLIDE[2] - SLIDE[0], SLIDE[3] - SLIDE[1]
+    img = np.full((h, w), 255, np.uint8)
+    cv2.putText(img, "Summary table", (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, 0, 1)
+    rng = np.random.default_rng(rows_seed)
+    cv2.line(img, (4, 20), (w - 4, 20), 120, 1)
+    for r in range(6):
+        y = 34 + 16 * r
+        for c in range(4):
+            cv2.putText(img, str(int(rng.integers(100, 999))), (10 + 52 * c, y), cv2.FONT_HERSHEY_SIMPLEX, 0.42, 0, 1)
+    return img
+
+
+def test_same_layout_different_table_is_a_new_slide(monkeypatch):
+    """Two tables in the same grid share most edges, but their numbers change in place: not a build step."""
+    original = slide_content
+    monkeypatch.setitem(globals(), 'slide_content', lambda kind, bullets=3: table_slide(kind) if kind >= 10 else original(kind, bullets))
+    _, _, slides = run([(30, {'kind': 1}), (30, {'kind': 10}), (30, {'kind': 11}), (30, {'kind': 2})])
+    assert len(slides) == 4
+
+
+def test_ink_change_separates_build_from_replacement():
+    a = table_slide(1)
+    built = a.copy()
+    cv2.putText(built, "extra footnote", (6, a.shape[0] - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.35, 0, 1)
+    other = table_slide(2)
+    ea, eb, eo = vu.edge_map(a), vu.edge_map(built), vu.edge_map(other)
+    assert vu.ink_change(a, built, ea, eb) < 0.05
+    assert vu.ink_change(a, other, ea, eo) > vu.BUILD_INK
+
+
+# ── voice-based talk boundaries (speaker_id) on synthetic voice prints ──────────────────────
+def _unit(v):
+    v = np.asarray(v, float)
+    return v / np.linalg.norm(v)
+
+
+def test_presenter_span_finds_start_and_end_by_voice():
+    sid = pytest.importorskip("speaker_id")
+    rng = np.random.default_rng(1)
+    chair, presenter, asker = (_unit(rng.normal(size=256)) for _ in range(3))
+    script = [(0, 20, chair), (20, 30, chair), (30, 600, presenter), (600, 615, chair), (615, 640, asker), (640, 660, presenter)]
+    segs, prints = [], []
+    for a, b, v in script:
+        for t in np.arange(a, b, 5.0):
+            segs.append({'start': float(t), 'end': float(min(t + 5, b)), 'text': 'x'})
+            prints.append(_unit(v + 0.15 * rng.normal(size=256)))
+    prints = np.array(prints, np.float32)
+    start, end = sid.presenter_span(segs, prints, presenter, [chair, asker], (0, 90), (560, 660))
+    assert start == 30.0          # the presenter's first line, not the chair's introduction before it
+    assert end == 600.0           # their last line before the chair opens the questions
+
+
+def test_voice_onset_inside_a_line():
+    sid = pytest.importorskip("speaker_id")
+    rng = np.random.default_rng(2)
+    chair, presenter = _unit(rng.normal(size=256)), _unit(rng.normal(size=256))
+    windows = [(t, _unit((chair if t < 12 else presenter) + 0.1 * rng.normal(size=256))) for t in np.arange(0, 20, 0.5)]
+    assert sid.voice_onset(windows, presenter, [chair]) == 12.0
+
+
+def test_parse_json_survives_model_slips():
+    vp = pytest.importorskip("video_pipeline")
+    # a corrupted number, then a second "corrected" answer after some prose: the last answer counts, the slip becomes null
+    reply = ('{"parts": [{"type": "talk", "start": 10, "end": 4huge}]}\n\nCorrection: exact seconds below.\n\n'
+             '{"parts": [{"type": "talk", "start": 12, "end": 40}, {"type": "qa", "start": 40, "end": 50,}]}')
+    d = vp._parse_json(reply)
+    assert [p['start'] for p in d['parts']] == [12, 40]
+    assert vp._parse_json('{"parts": [{"start": 1, "end": 7x}]}')['parts'][0]['end'] is None
+    assert vp._parse_json('```json\n{"a": [1, {"b": 2}]}\n```') == {'a': [1, {'b': 2}]}
+
+
+def test_late_qa_becomes_panel():
+    vp = pytest.importorskip("video_pipeline")
+    data = {'parts': [{'type': 'talk', 'start': 0, 'end': 100, 'talk': 1}, {'type': 'talk', 'start': 100, 'end': 200, 'talk': 2},
+                      {'type': 'qa', 'start': 200, 'end': 300, 'talk': 1}]}
+    parts = vp.VideoPipeline._clean_parts(data, [], 300.0)['parts']
+    assert [p['type'] for p in parts] == ['talk', 'talk', 'panel']
+
+
+def test_closing_line_opens_with_presenter():
+    sid = pytest.importorskip("speaker_id")
+    rng = np.random.default_rng(3)
+    chair, presenter = _unit(rng.normal(size=256)), _unit(rng.normal(size=256))
+    noise = lambda: _unit(rng.normal(size=256))
+    # the presenter's thanks, then applause (no clear voice): the line is theirs
+    thanks = [(t, _unit(presenter + 0.1 * rng.normal(size=256))) for t in np.arange(0, 2, 0.5)] + [(t, noise()) for t in np.arange(2, 5, 0.5)]
+    assert sid.opens_with(thanks, presenter, [chair])
+    # the chair speaks first: not theirs
+    chair_line = [(t, _unit(chair + 0.1 * rng.normal(size=256))) for t in np.arange(0, 3, 0.5)]
+    assert not sid.opens_with(chair_line, presenter, [chair])
+
+
+# ── content capture: sentences, slide terms, numbers, coverage, key frames ──────────────────
+def test_sentences_cut_at_full_stops_and_pauses():
+    segs = [{'start': 0, 'end': 6, 'text': 'x', 'words': [[0, 0.5, ' This'], [0.5, 1, ' is'], [1, 1.5, ' one.'], [1.6, 2, ' Here'],
+                                                          [2, 2.5, ' is'], [2.5, 3, ' Dr.'], [3, 3.5, ' Smith'], [5.5, 6, ' again']]}]
+    out = vu.sentences(segs)
+    assert [s['text'] for s in out] == ['This is one.', 'Here is Dr. Smith', 'again']
+    assert out[1]['start'] == 1.6 and out[2]['start'] == 5.5
+
+
+def test_slide_terms_finds_codes_and_genes():
+    terms = vu.slide_terms("ARV-806 a PROTAC KRAS G12D degrader. Phase 1 TABLE Results 2025, n=34. Morello A et al, sotorasib")
+    low = [t.lower() for t in terms]
+    for want in ('arv-806', 'protac', 'kras', 'g12d', 'sotorasib', 'morello'):
+        assert want in low
+    assert 'table' not in low and '2025' not in low
+
+
+def test_numbers_in():
+    vp = pytest.importorskip("video_pipeline")
+    assert vp.VideoPipeline.numbers_in("ORR 34.5% in 1,204 patients, arm 2, p=.03") == ['34.5', '1204', '0.03']
+
+
+def test_transcript_confidence():
+    segs = [{'start': 0, 'end': 4, 'text': 'a b', 'words': [[0.0, 1.0, 'a', 0.9], [1.0, 2.0, 'b', 0.5]]},
+            {'start': 10, 'end': 12, 'text': 'c', 'words': [[10.0, 11.0, 'c', 0.1]]}]
+    assert vu.confidence(segs, 0, 5) == 0.7
+    assert vu.confidence([{'start': 0, 'end': 1, 'text': 'x', 'words': [[0.0, 1.0, 'x']]}], 0, 5) is None
+
+
+def test_key_frames_for_a_video_on_a_slide():
+    rng = np.random.default_rng(4)
+    crops = np.full((60, 40, 60), 200, np.uint8)
+    for t in range(10, 50):                 # a moving picture in one corner for 40 s
+        crops[t, 5:20, 5:25] = rng.integers(0, 255, (15, 20))
+        crops[t, 5:20, 5:25] = (crops[t, 5:20, 5:25] // 64) * 64 + (t * 5) % 64
+    times = np.arange(60) + 0.5
+    s = vu.SlideSegment(index=0, visits=[(0.0, 60.0)], final_times=[55.5])
+    still = vu.SlideSegment(index=1, visits=[(0.0, 9.0)], final_times=[5.5])
+    vu.key_frames([s, still], crops, np.ones((40, 60), bool), times)
+    assert 2 <= len(s.key_times) <= vu.KEY_FRAMES and all(10 <= t <= 50 for t in s.key_times)
+    assert still.key_times == []
+
+
+def test_degraded_speech_is_detected():
+    assert vu.degraded([{'text': 'WE TREASURED THE OVARING CANCER PATIENTS'}])
+    assert vu.degraded([{'text': 'at the university of chicago medicine medicine medicine'}])
+    assert not vu.degraded([{'text': 'We gave IACS-6274 with bevacizumab and paclitaxel in ovarian cancer.'}])
+
+
+def test_slides_between_talks_go_to_the_right_talk():
+    from video_pipeline import VideoPipeline
+    parts = [{'type': 'talk', 'talk': 1, 'start': 0, 'end': 100, 'speaker': 'Victor Moreno', 'title': 'Multispecific engagers'},
+             {'type': 'moderation', 'start': 100, 'end': 140},
+             {'type': 'talk', 'talk': 2, 'start': 140, 'end': 300, 'speaker': 'H. Charles Manning', 'title': 'Translating radiopharmaceutical innovation'}]
+    S = lambda i, a, b: vu.SlideSegment(index=i, visits=[(a, b)])
+    slides = [S(0, 10, 100), S(1, 102, 108), S(2, 108, 115), S(3, 115, 125), S(4, 125, 135), S(5, 135, 300)]
+    ocr = ['', 'Thank you START Madrid', 'Room 111 Chair Sanchez session agenda', 'Translating Radiopharmaceutical Innovation',
+           'Disclosure information Henry Charles Manning', 'Results']
+    _, talk_of = VideoPipeline.assign_slides(slides, parts, ocr)
+    got = {i: talk_of.get(i, {}).get('_n') for i in range(6)}
+    assert got == {0: 1, 1: 1, 2: None, 3: 2, 4: 2, 5: 2}
+
+
+def test_gist_takes_the_first_sentences():
+    from video_pipeline import VideoPipeline
+    s = "The talk presents AT-1965. It is a CMTR2 inhibitor. Responses were seen in 3 patients. More data follow."
+    assert VideoPipeline.gist(s) == "The talk presents AT-1965. It is a CMTR2 inhibitor. Responses were seen in 3 patients."
+
+
+def test_note_check_scores_key_points(tmp_path):
+    from video_pipeline import VideoPipeline
+    vp = VideoPipeline.__new__(VideoPipeline)
+    reply = '{"key_points": [{"point": "ORR was 39%", "in_note": true}, {"point": "CTLA-4 was combined", "in_note": true}, '             '{"point": "a phase 2 starts in 2027", "in_note": false}, {"point": "no new safety signal", "in_note": true}], '             '"unsupported": ["the drug is approved"]}'
+    calls = []
+    vp._call = lambda content, steps, model=None, system=None: (calls.append(1) or reply, True)
+    vp.SUMMARY_MODEL = 'haiku'
+    talk = ' '.join(['word'] * 80)
+    q = vp.check_note(tmp_path, 'talk1', talk, 'note text')
+    assert q['completeness'] == 0.75 and q['unsupported'] == 1 and q['missing'] == ['a phase 2 starts in 2027']
+    assert vp.check_note(tmp_path, 'talk1', talk, 'note text') == q and len(calls) == 1    # cached
