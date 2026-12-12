@@ -310,11 +310,151 @@ def test_gist_takes_the_first_sentences():
 def test_note_check_scores_key_points(tmp_path):
     from video_pipeline import VideoPipeline
     vp = VideoPipeline.__new__(VideoPipeline)
-    reply = '{"key_points": [{"point": "ORR was 39%", "in_note": true}, {"point": "CTLA-4 was combined", "in_note": true}, '             '{"point": "a phase 2 starts in 2027", "in_note": false}, {"point": "no new safety signal", "in_note": true}], '             '"unsupported": ["the drug is approved"]}'
+    reply = '{"key_points": [{"point": "ORR was 39%", "in_note": true}, {"point": "CTLA-4 was combined", "in_note": true}, '             '{"point": "a phase 2 starts in 2027", "in_note": false}, {"point": "no new safety signal", "in_note": true}], '             '"unsupported": [{"claim": "the drug is approved", "problem": "not said", "said": ""}, '             '{"claim": "ORR was 39%", "problem": "supported"}, "free text that is not a finding"]}'
     calls = []
     vp._call = lambda content, steps, model=None, system=None: (calls.append(1) or reply, True)
     vp.SUMMARY_MODEL = 'haiku'
     talk = ' '.join(['word'] * 80)
     q = vp.check_note(tmp_path, 'talk1', talk, 'note text')
     assert q['completeness'] == 0.75 and q['unsupported'] == 1 and q['missing'] == ['a phase 2 starts in 2027']
+    assert q['unsupported_list'] == ['the drug is approved (not said)']    # only findings with a named problem count
     assert vp.check_note(tmp_path, 'talk1', talk, 'note text') == q and len(calls) == 1    # cached
+
+
+def test_speaker_names_lose_titles_and_degrees():
+    from video_pipeline import VideoPipeline as V
+    assert V.clean_name('Professor Tony Mok') == 'Tony Mok'
+    assert V.clean_name('Prof.dr. Erik Danen') == 'Erik Danen'
+    assert V.clean_name('Ugur Sahin M.D') == 'Ugur Sahin'
+    assert V.clean_name('Chiara AMBROGIO, PhD') == 'Chiara Ambrogio'
+    assert V.clean_name('Aditya Bardia, MD, MPH, FASCO') == 'Aditya Bardia'
+    assert V.clean_name('Paul W.H.I. Parren') == 'Paul W.H.I. Parren'
+
+
+def test_slide_speech_stays_within_its_talk():
+    from video_pipeline import VideoPipeline
+    vp = VideoPipeline.__new__(VideoPipeline)
+    sents = [{'start': 5.0, 'text': 'Chair introduces the speaker.'}, {'start': 20.0, 'text': 'Our results show a response.'},
+             {'start': 95.0, 'text': 'Thank you.'}, {'start': 105.0, 'text': 'Chair: next we hear from Dr. B.'}]
+    last = vu.SlideSegment(index=3, visits=[(0.0, 110.0)])
+    said = vp.slide_speech(last, sents, None, (12.0, 100.0))
+    assert said == 'Our results show a response. Thank you.'
+    assert 'Chair' in vp.slide_speech(last, sents, None)
+
+
+def test_long_discussions_are_split_between_turns():
+    from video_pipeline import VideoPipeline
+    turns = '\n'.join(f"[Speaker {i % 3}] " + 'word ' * 50 for i in range(40))
+    parts = VideoPipeline._split_text(turns, 2000)
+    assert len(parts) > 1 and all(len(p) <= 2000 for p in parts)
+    assert '\n'.join(parts) == turns                      # nothing lost, every cut between two turns
+    assert VideoPipeline._split_text('short', 2000) == ['short']
+
+
+def test_a_cut_off_qa_reply_is_redone_in_halves():
+    from video_pipeline import VideoPipeline
+    vp = VideoPipeline.__new__(VideoPipeline)
+    vp.names, vp.SUMMARY_MODEL = [], 'haiku'
+    seen = []
+
+    def call(content, steps, model=None, system=None):
+        text = content[0]['text']
+        seen.append(len(text))
+        return f"- **Q** part {len(seen)}", len(text) < 9000    # a long part comes back cut off
+    vp._call = call
+    turns = '\n'.join(f"[Speaker {i % 2}] " + 'word ' * 60 for i in range(40))
+    out = vp._qa_section('a panel discussion', turns, 'Session')
+    assert len(seen) == 3 and out.count('**Q**') == 2   # the whole text cut off, then done again as two halves
+
+
+def test_note_check_asks_again_after_an_unusable_reply(tmp_path):
+    from video_pipeline import VideoPipeline
+    vp = VideoPipeline.__new__(VideoPipeline)
+    replies = iter(['Sorry, here is my view of the note.', '{"key_points": [{"point": "ORR 39%", "in_note": true}], "unsupported": []}'])
+    vp._call = lambda content, steps, model=None, system=None: (next(replies), True)
+    vp.SUMMARY_MODEL = 'haiku'
+    q = vp.check_note(tmp_path, 'talk1', ' '.join(['word'] * 80), 'note')
+    assert q['completeness'] == 1.0 and q['unsupported'] == 0
+
+
+def test_json_given_in_pieces_is_merged():
+    from video_pipeline import _parse_json
+    assert _parse_json('{"key_points": [1]}\n\n{"unsupported": []}') == {"key_points": [1], "unsupported": []}
+    assert _parse_json('{"a": 1}\nCorrection:\n{"a": 2}') == {"a": 2}          # a corrected answer still wins
+
+
+def test_double_hyphen_dashes_go_but_rules_tables_and_arrows_stay():
+    from video_pipeline import no_dashes
+    assert no_dashes('But -- Ozdemir et al.') == 'But, Ozdemir et al.'
+    assert no_dashes('patients—patients') == 'patients, patients'
+    for keep in ('---', '|---|---|', 'A --> B', 'B <-- A', '<!-- note -->'):
+        assert no_dashes(keep) == keep
+
+
+def test_edits_apply_only_where_they_match_exactly_once():
+    from video_pipeline import VideoPipeline as V
+    texts = {'summary': 'The drug cured all patients. It is safe.', 'spoken:2': 'It is safe. Responses were seen.'}
+    new, n = V.apply_edits(texts, [{'find': 'The drug cured all patients.', 'replace': 'The drug gave responses in 3 of 20 patients.'},
+                                   {'find': 'It is safe.', 'replace': 'It may be safe.'},           # in two parts: not applied
+                                   {'find': 'a sentence that is not there', 'replace': 'x'}])
+    assert len(n) == 1 and new['summary'] == 'The drug gave responses in 3 of 20 patients. It is safe.'
+    assert new['spoken:2'] == texts['spoken:2'] and texts['summary'].startswith('The drug cured')    # input left unchanged
+
+
+def _correcting_pipeline(recheck_claims):
+    """A note of two statements, the first unsupported; the recheck flags the given claims."""
+    from video_pipeline import VideoPipeline
+    vp = VideoPipeline.__new__(VideoPipeline)
+    vp.CORRECTION_ROUNDS = 1
+    finding = lambda c: {'claim': c, 'problem': 'stronger', 'transcript': '', 'sources': ''}
+    def check(work, name, transcript, note, sources=''):
+        claims = ['The drug cured all patients'] if name.endswith('#draft') else recheck_claims
+        return {'completeness': 1.0, 'unsupported': len(claims), 'key_points': 10, 'findings': [finding(c) for c in claims]}
+    vp.check_note = check
+    vp.correction_edits = lambda *a: [{'find': 'The drug cured all patients.', 'replace': 'Three of 20 patients responded to the drug.'}]
+    return vp
+
+
+NOTE = {'summary': 'The drug cured all patients. Side effects were mild and short.'}
+
+
+def test_a_correction_is_kept_when_the_recheck_confirms_it():
+    q, texts = _correcting_pipeline([]).check_and_correct(None, 'talk', 'transcript', dict(NOTE), '')
+    assert texts['summary'].startswith('Three of 20 patients responded') and q['corrected'] == 1 and q['unsupported'] == 0
+
+
+def test_an_edit_the_recheck_still_flags_is_dropped():
+    q, texts = _correcting_pipeline(['Three of 20 patients responded to the drug']).check_and_correct(None, 'talk', 't', dict(NOTE), '')
+    assert texts == NOTE and not q.get('corrected')
+
+
+def test_findings_elsewhere_do_not_count_against_an_edit():
+    q, texts = _correcting_pipeline(['Side effects were mild and short']).check_and_correct(None, 'talk', 't', dict(NOTE), '')
+    assert texts['summary'].startswith('Three of 20 patients responded') and q['corrected'] == 1
+
+
+def test_notes_and_slide_pdfs_go_to_two_trees_and_old_sessions_move_over(tmp_path):
+    from video_pipeline import VideoPipeline
+    vp = VideoPipeline.__new__(VideoPipeline)
+    vp.input_path, vp.output_dir = tmp_path / 'in', tmp_path / 'out'
+    vp.work_root, vp.notes_root, vp.slides_root = vp.output_dir / '_work', vp.output_dir / 'notes', vp.output_dir / 'slides'
+    (vp.input_path / 'Day1').mkdir(parents=True)
+    old = vp.output_dir / 'Day1' / 'Session A'
+    old.mkdir(parents=True)
+    for f in ('00_Session_Overview.md', '01_X_Talk.md', '01_X_Talk.pdf', 'transcript.md'):
+        (old / f).write_text('x')
+    out, work = vp.session_dirs(vp.input_path / 'Day1' / 'Session A.mp4')
+    assert out == vp.output_dir / 'notes' / 'Day1' / 'Session A'
+    assert sorted(p.name for p in out.iterdir()) == ['00_Session_Overview.md', '01_X_Talk.md', 'transcript.md']
+    assert [p.name for p in vp.pdf_dir(out).iterdir()] == ['01_X_Talk.pdf']
+    assert vp.pdf_dir(out) == vp.output_dir / 'slides' / 'Day1' / 'Session A'
+    assert not (vp.output_dir / 'Day1').exists() and vp.slides_folder(out) == 'Day1/Session A'
+
+
+def test_a_loosely_quoted_claim_is_located_in_the_note():
+    from video_pipeline import VideoPipeline as V
+    texts = {'summary': 'BNT142 matched a protein bispecific in mice. Repeated dosing was feasible in mice and non-human primates.',
+             'spoken:3': 'The speaker thanked the team for the work.'}
+    assert V.locate('Repeated weekly dosing of BNT142 was feasible in both mice and non-human primates', texts) == \
+        'Repeated dosing was feasible in mice and non-human primates.'
+    assert V.locate('an unrelated statement about weather forecasts', texts) == ''

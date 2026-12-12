@@ -57,6 +57,8 @@ def no_dashes(text: str) -> str:
         return text
     text = re.sub(r'(?<=\d)\s*[–—]\s*(?=[\d−-]?\d)', ' to ', text)
     text = re.sub(r'\s*[—–]\s*', ', ', text)
+    # a double hyphen used as a dash (not part of a rule, a table line or an arrow such as "-->")
+    text = re.sub(r'(?<![-<!|])\s*--\s*(?![->|])', ', ', text)
     text = re.sub(r'(?m)^, ', '', text)
     return text.replace(',,', ',')
 
@@ -91,6 +93,13 @@ def _parse_json(text: str) -> Optional[Any]:
             nxt = text.find('}\n', i) + 1 or len(text)
         i = text.find('{', nxt)
     if len(blocks) > 1:
+        # blocks with different keys are one answer given in pieces ({"key_points": ...} then {"unsupported": ...}): merged;
+        # a block that repeats keys is a corrected answer and replaces what it repeats
+        if all(isinstance(b, dict) for b in blocks):
+            merged: Dict[str, Any] = {}
+            for b in blocks:
+                merged.update(b)
+            return merged
         return blocks[-1]
     if blocks:
         return blocks[0]
@@ -123,7 +132,7 @@ class VideoPipeline:
     VISION_MODEL = LazyModel("sonnet", "VISION_MODEL")
     SUMMARY_MODEL = LazyModel("haiku", "SUMMARY_MODEL")    # intro, Q&A and moderation summaries: plain text, no image
     SAME_PERSON = 0.7                                      # voice prints of two talks this alike are one presenter
-    READ_VERSION = 4                                       # part of the reading cache key: a prompt change rereads the slides
+    READ_VERSION = 5                                       # part of the reading cache key: a prompt change rereads the slides
     DENSE_WORDS = 180                   # a slide with more OCR words than this is read from an enlarged image
     SIMPLE_WORDS = 40                   # a slide with fewer OCR words and no figure is read by the summary model (title, disclosure)
     SLIDE_WORKERS = 4
@@ -153,7 +162,7 @@ KEY POINT:
 <one sentence: what this slide communicates>
 
 SPOKEN:
-<Everything the speaker said about this slide, in plain prose: their explanation, interpretation and emphasis, and EVERY fact they added beyond what is printed: each number, percentage, sample size, dose, time, comparison, drug, target, trial, name, reason, caveat, opinion, anecdote and announcement. Leave none of them out; use as many sentences as that takes (usually 3 to 10). Use only the transcript; write "Nothing substantive was said about this slide." if the transcript has nothing about it. Do not repeat the slide text.>
+<Everything the speaker said about this slide, in plain prose: their explanation, interpretation and emphasis, and EVERY fact they added beyond what is printed: each number, percentage, sample size, dose, time, comparison, drug, target, trial, name, reason, caveat, opinion, anecdote and announcement. Leave none of them out; use as many sentences as that takes (usually 3 to 10). Use only the transcript; write "Nothing substantive was said about this slide." if the transcript has nothing about it. Do not repeat the slide text. Add nothing from your own knowledge: no background, explanation, identification (which drug or company a misheard name means, unless the slide prints it) or label (such as "preclinical" or "EGFR-independent") the speaker did not give. Keep the speaker's own qualifiers ("early", "may", "needs validation") and do not make a statement stronger than the speaker did.>
 
 Exception: for a disclosure, conflict of interest or acknowledgements slide write only one TEXT line that summarises it (for example "Disclosures: consulting or research funding from 12 companies, including Pfizer and Roche." or "Acknowledgements: patients, families, investigators and the study team."), VISUAL: none, and keep KEY POINT and SPOKEN to one sentence each.
 Spelling: the transcript is automatic and mishears technical words. Wherever the speech refers to something the slide prints (a drug or compound code, gene, protein, trial name, person, number), write it as the slide spells it, and correct other obvious mishearings of drug, gene and trial names. Do not mention the corrections.
@@ -162,14 +171,14 @@ Write plain punctuation: no em dashes or en dashes (use a comma, a colon or "to"
     ZOOM_NOTE = "\nThe slide is sent enlarged, so that its small print (tables, axis ticks, footnotes, citations) can be read: read all of it."
     FRAMES_NOTE = "\nA video or animation plays on this slide. The {n} images after the slide are frames from it at different moments: describe in VISUAL what it shows and how it changes."
 
-    QA_PROMPT = """Below is the automatic transcript of {what} in a recorded scientific conference session ("{session}"){who}. Each turn starts with the speaker as recognised from their voice, in square brackets. The voice labels are usually right but can be wrong for a short turn; "another speaker" is a voice that is none of the chairs and presenters, usually an audience member at a microphone. A chair may read out questions sent in online.
+    QA_PROMPT = """Below is the automatic transcript of {what} in a recorded conference session ("{session}"){who}. Each turn starts with the speaker as recognised from their voice, in square brackets. The voice labels are usually right but can be wrong for a short turn; "another speaker" is a voice that is none of the chairs and presenters, usually an audience member at a microphone. A chair may read out questions sent in online.
 ---
 {text}
 ---
 {names}Write every question and its answer as markdown, in the order asked, with nothing before or after:
-- **Q** (<who asked: "audience member", the chair by name, or the asker's name and affiliation if they give it; add "read by the chair" for an online question>): <the question, complete>
+- **Q** (<who asked: "audience member" for another speaker; a chair by name only when the voice label or the transcript names them, else "the chair"; or the asker's name and affiliation if they give it; add "read by the chair" for an online question>): <the question, complete>
   **A** (<who answered, by name>): <the answer, complete: every number, drug, trial, reason and caveat given>
-When several people answer one question, give each their own **A** line. Do not leave out any question or any fact from an answer. Use only what the transcript says; spell names as the list above gives them; refer to people by name or role, not by "he" or "she". No em dashes or en dashes. If the transcript holds no question at all, answer exactly: Nothing substantive."""
+When several people answer one question, give each their own **A** line. Do not leave out any question or any fact from an answer. Use only what the transcript says; spell names as the list above gives them; when the transcript does not show which person spoke, give their role alone ("the chair", "audience member") and never guess or list possible names; refer to people by name or role, not by "he" or "she". No em dashes or en dashes. If the transcript holds no question at all, answer exactly: Nothing substantive."""
 
     IDENTITY_PROMPT = """Below is what the first slides of a recorded conference talk show (read by a vision model), and what the chair and the speaker said at the start of the talk (automatic transcript, which can mishear names). The talk was so far listed as: speaker "{speaker}", affiliation "{affiliation}", title "{title}".
 ---
@@ -178,20 +187,46 @@ When several people answer one question, give each their own **A** line. Do not 
 From the title slide first, and from the introduction only where the slide does not say it, give the talk's exact title, the presenting speaker's name and affiliation, and the co-authors or contributors the title slide lists. Spell names as the slide does. Use null for anything not given. Answer with JSON only:
 {{"title": "...", "speaker": "...", "affiliation": "...", "coauthors": ["..."]}}"""
 
-    QUALITY_PROMPT = """You check a note written from a recorded conference talk against the talk's transcript. The talk can be on any subject (science, technology, business, organisation). The transcript comes from an automatic speech recogniser and mishears names and technical words ("CTA4" for CTLA-4): judge meaning, never spelling. The note's "Slide content" parts are readings of the slide images, not of the speech: do not check them, and never count slide text the speaker did not talk about.
+    QUALITY_PROMPT = """You check a note written by a model from a recorded conference talk. The talk can be on any subject (science, technology, business, organisation). The transcript comes from an automatic speech recogniser and mishears names and technical words ("CTA4" for CTLA-4): judge meaning, never spelling.
 
-TRANSCRIPT:
+TRANSCRIPT (what was said):
 \"\"\"{transcript}\"\"\"
+
+SOURCES (the text and figures read from the talk's slides, and the published abstract when there is one; trusted, do not check them):
+\"\"\"{sources}\"\"\"
+
+NOTE (written from the transcript and the sources; this is what you check):
+\"\"\"{note}\"\"\"
+
+1. List the key points of what was said: the findings, results, numbers, arguments, examples, recommendations and conclusions a listener would want to keep (at most 30, fewer for a short talk). Leave out greetings, thanks and housekeeping.
+2. For each key point, decide whether the NOTE or the SOURCES give it, in any wording.
+3. Find the NOTE's statements that may not be supported (at most 12). For each, first write what the TRANSCRIPT says about it and what the SOURCES say about it, then judge:
+- "none": the transcript or the sources support it, in any wording. A number, name or result printed in the SOURCES supports it even when the speaker did not say it aloud; a misheard name written the way the slides spell it is supported. A statement the NOTE gives as coming from the abstract or a slide ("the abstract reports ...") is judged against that source alone, not against the speech.
+- "not said": neither the transcript nor the sources say it (an explanation, label or background the speaker did not give).
+- "stronger": stronger or more general than both (a hedge dropped, one subgroup made the whole, a question made a conclusion).
+- "different": the transcript and sources say something else.
+
+Answer with JSON only, "claim" quoting the NOTE's words (at most 25 words):
+{{"key_points": [{{"point": "...", "in_note": true}}], "unsupported": [{{"claim": "...", "transcript": "...", "sources": "...", "problem": "none"}}]}}"""
+
+    CORRECT_PROMPT = """You correct a note written by a model from a recorded conference talk. The talk can be on any subject. A check found statements in the note that the talk does not support; each finding gives the claim as the check put it, "note_text" (the note's own sentence the claim is about, copied exactly), what the transcript and the sources say about it, and the problem.
+
+TRANSCRIPT (what was said; an automatic transcript that mishears names):
+\"\"\"{transcript}\"\"\"
+
+SOURCES (read from the talk's slides, and the published abstract when there is one):
+\"\"\"{sources}\"\"\"
 
 NOTE:
 \"\"\"{note}\"\"\"
 
-1. List the key points of what was said: the findings, results, numbers, arguments, examples, recommendations and conclusions a listener would want to keep (at most 30, fewer for a short talk). Leave out greetings, thanks and housekeeping.
-2. For each key point, decide whether the note gives it anywhere, in any wording.
-3. List statements in the note's "What was said", Introduction, Q&A, Executive Summary and Key Takeaways that neither the transcript nor the note's own slide content supports (at most 10).
+FINDINGS:
+{findings}
 
-Answer with JSON only:
-{{"key_points": [{{"point": "...", "in_note": true}}], "unsupported": ["..."]}}"""
+For each finding, change the smallest stretch of the NOTE so that it says only what the transcript or the sources say, as strongly as they say it: put back a qualifier that was dropped, narrow a statement made too general to what was said, remove an explanation, label or background the speaker did not give, or correct a number or a name. Keep every other fact and the note's style. Leave a finding alone if the transcript or the sources do support the statement after all. Write no em dashes or en dashes.
+
+Answer with JSON only, one edit per finding you correct. "find" is copied character for character from the NOTE: usually the finding's "note_text" or a part of it (whole sentences, long enough to occur only once, never a heading such as "Slide 3:" or "Key point:", never the claim's or the transcript's wording); "replace" is the corrected text, empty to remove it. Add no fact that the transcript or the sources do not give:
+{{"edits": [{{"find": "...", "replace": "..."}}]}}"""
 
     TALKS_PROMPT = """You are segmenting the recording of one conference session into its parts. The session is "{session}" ({duration}).
 
@@ -238,11 +273,11 @@ Below is, for every slide in order, what the slide shows and what the speaker sa
 
 Produce TWO sections separated by the exact delimiter "---TAKEAWAYS---":
 
-SECTION 1: Executive Summary (3 to 5 paragraphs of scientific prose): the question or topic, methods, the key results with their numbers, the speaker's interpretation and the clinical or scientific implications, and what came up in the Q&A if it adds something (if there was no Q&A, do not mention it). Use only the content above. No heading. No em dashes or en dashes.
+SECTION 1: Executive Summary (3 to 5 paragraphs of scientific prose): the question or topic, methods, the key results with their numbers, the speaker's interpretation and the clinical or scientific implications, and what came up in the Q&A if it adds something (if there was no Q&A, do not mention it). Use only the content above and stay as close to it as the speaker was: give each result with the speaker's own context (which study, cohort, dose or phase) and qualifiers, and do not generalise, strengthen or reinterpret it, or add anything from your own knowledge. A fact that only the published abstract gives is introduced as such ("the abstract reports ..."). No heading. No em dashes or en dashes.
 
 ---TAKEAWAYS---
 
-SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each. No heading."""
+SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each, each one a point the speaker made or showed, as strongly as the speaker made it. No heading."""
 
     def __init__(self, input_path: str, output_dir: str = 'output_videos', abstract_book: Optional[str] = None,
                  recursive: bool = False, whisper_model: str = 'small', sample_fps: float = vu.SAMPLE_FPS,
@@ -251,6 +286,9 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each. No 
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.work_root = self.output_dir / '_work'
+        # the notes and the slide PDFs in two trees of the same shape, so the PDFs can be uploaded on their own
+        self.notes_root = self.output_dir / 'notes'
+        self.slides_root = self.output_dir / 'slides'
         self.recursive = recursive
         self.whisper_model = whisper_model
         self.sample_fps = sample_fps
@@ -290,6 +328,10 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each. No 
         `system` is instructions shared by many calls: sent as a cached block, so that after the first call it is read from the cache.
         Returns (text, complete)."""
         extra = {'system': [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]} if system else {}
+        if model is not None and str(model) == str(self.SUMMARY_MODEL):
+            # the summary model thinks before it answers unless told not to: on a long talk the thinking used most of the reply
+            # limit, so the answer was cut off (and paid for as output). Its tasks (summaries, Q&A, checks) need no thinking.
+            extra['thinking'] = {'type': 'disabled'}
         client = self.client()
         if client is None:
             return '', False
@@ -337,17 +379,42 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each. No 
         return sorted(p for p in pattern if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS)
 
     def session_dirs(self, video: Path) -> Tuple[Path, Path]:
-        """(output folder, work folder) of a video. The output keeps the video's sub-folder (Day1, Day2 ...) below the input folder."""
+        """(notes folder, work folder) of a video. The notes (and transcript) go to notes/<sub-folder>/<session>/ and the slide PDFs
+        to the same tree under slides/ (see pdf_dir), the sub-folder (Day1, Day2 ...) being the video's below the input folder. A
+        session written in the earlier layout (notes and PDFs together in <sub-folder>/<session>/) is moved over."""
         try:
             rel = video.parent.relative_to(self.input_path) if self.input_path.is_dir() else Path(video.parent.name)
         except ValueError:
             rel = Path(video.parent.name)
         name = sanitize_filename(video.stem, 120)
-        out = self.output_dir / rel / name
+        out = self.notes_root / rel / name
         work = self.work_root / rel / name
         out.mkdir(parents=True, exist_ok=True)
         work.mkdir(parents=True, exist_ok=True)
+        self.pdf_dir(out)
+        legacy = self.output_dir / rel / name
+        if legacy.is_dir():
+            for f in legacy.iterdir():
+                if f.is_file():
+                    dest = (self.pdf_dir(out) if f.suffix.lower() == '.pdf' else out) / f.name
+                    f.replace(dest)
+            for d in (legacy, legacy.parent):
+                if d != self.output_dir and d.is_dir() and not any(d.iterdir()):
+                    try:
+                        d.rmdir()
+                    except OSError:   # a synced folder (OneDrive) or an open editor can hold it for a while; it is empty
+                        logger.info(f"        could not remove the empty folder {d} yet; it can be deleted later")
         return out, work
+
+    def pdf_dir(self, out: Path) -> Path:
+        """The slides folder matching a notes folder (same Day and session sub-folders under slides/)."""
+        d = self.slides_root / out.relative_to(self.notes_root)
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def slides_folder(self, out: Path) -> str:
+        """Where a session's PDFs sit, named for the reader: the folder path below the slides folder, e.g. "Day3/<session>"."""
+        return out.relative_to(self.notes_root).as_posix()
 
     # ── stage 1 to 3: frames, layout, slides ─────────────────────────────────────────────────
     def stage_slides(self, video: Path, work: Path) -> Tuple[vu.Layout, List[vu.SlideSegment], Dict[str, Any]]:
@@ -571,7 +638,7 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each. No 
         if para:
             lines.append(' '.join(para) + '\n')
         path = out / 'transcript.md'
-        path.write_text('\n'.join(lines), encoding='utf-8')
+        path.write_text(no_dashes('\n'.join(lines)), encoding='utf-8')
         return path
 
     # ── stage 5: talks ───────────────────────────────────────────────────────────────────────
@@ -970,21 +1037,30 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
 
     LEAD = 1.5                          # a sentence begun up to this long before a slide change is about the new slide
 
-    def slide_speech(self, slide: vu.SlideSegment, segments: List[Dict[str, Any]], next_start: Optional[float]) -> str:
+    def slide_speech(self, slide: vu.SlideSegment, segments: List[Dict[str, Any]], next_start: Optional[float],
+                     within: Optional[Tuple[float, float]] = None) -> str:
         """What was said while the slide was on screen (all its visits), cut at whole sentences. A sentence belongs to the slide on
         screen when it began, except that one begun in the last `LEAD` seconds before the slide changes is taken as an announcement of
         the next slide ("on the next slide you see"). The last visit runs on to the next slide, so that speech in a short camera shot
-        after the slide still counts for it. `segments` are sentences (see vu.sentences)."""
+        after the slide still counts for it. `within` is the talk's own time (its talk and Q&A parts): speech outside it is the
+        chair's (an introduction while the title slide is up, the thanks and the next speaker's introduction while the last slide is
+        still up) and does not count for the slide. `segments` are sentences (see vu.sentences)."""
         texts = []
         for k, (a, b) in enumerate(slide.visits):
             end = b
             if k == len(slide.visits) - 1 and next_start is not None and 0 < next_start - b < 20:
                 end = next_start
+            if within:
+                a, end = max(a, within[0] + self.LEAD), min(end, within[1] + self.LEAD)
+                if end <= a:
+                    continue
             texts.append(' '.join(s['text'] for s in segments if a - self.LEAD <= s['start'] < end - self.LEAD).strip())
         return ' '.join(t for t in texts if t).strip()
 
     def stage_read(self, work: Path, slides: List[vu.SlideSegment], pages: List[Path], ocr: List[str], segments: List[Dict[str, Any]],
-                   talk_of: Dict[int, Dict[str, Any]], session: str) -> List[Dict[str, Any]]:
+                   talk_of: Dict[int, Dict[str, Any]], session: str, only: Optional[set] = None) -> List[Dict[str, Any]]:
+        """Each slide read by the vision model together with what was said while it was shown (cached). `only` reads just those
+        slide indices (the others come back as None), for testing a change on a few slides."""
         path = work / 'slide_readings.json'
         done: Dict[str, Any] = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
         starts = sorted(v[0] for s in slides for v in s.visits)
@@ -995,7 +1071,8 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
 
         def one(i: int) -> Dict[str, Any]:
             s = slides[i]
-            speech = self.slide_speech(s, segments, next_start(s))
+            t = talk_of.get(s.index) or {}
+            speech = self.slide_speech(s, segments, next_start(s), t.get('_within'))
             frames = [p for p in (self.key_frame_path(work, s, k) for k in range(len(s.key_times))) if p.exists()]
             stamp = str(pages[i].stat().st_mtime if pages[i].exists() else '') + ''.join(p.name for p in frames)
             key = f"v{self.READ_VERSION}:{s.index}:{hashlib.sha1((speech + stamp).encode('utf-8')).hexdigest()[:12]}"
@@ -1004,7 +1081,7 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             from PIL import Image
             if not pages[i].exists():
                 return {'text': '', 'visual': '', 'key_point': '', 'spoken': '', 'error': 'no page image', 'speech': speech, '_key': key}
-            talk = talk_of.get(i) or {}
+            talk = talk_of.get(s.index) or {}
             ctx = f"Session: {session}."
             if talk.get('title'):
                 ctx += f" Talk: \"{talk['title']}\"" + (f" by {talk['speaker']}." if talk.get('speaker') else '.')
@@ -1039,15 +1116,15 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
                       'ocr_numbers_missing': missing[:20], 'frames': len(frames), 'model': 'summary' if simple else 'vision'})
             return r
 
-        todo = [i for i in range(len(slides))]
-        logger.info(f"  [6/7] Reading {len(slides)} slides with what was said on each")
+        todo = [i for i in range(len(slides)) if only is None or slides[i].index in only]
+        logger.info(f"  [6/7] Reading {len(todo)} slides with what was said on each")
         results: List[Dict[str, Any]] = [None] * len(slides)  # type: ignore
         with ThreadPoolExecutor(max_workers=self.SLIDE_WORKERS) as pool:
             for i, r in zip(todo, pool.map(one, todo)):
                 results[i] = r
                 done[r['_key']] = r
         vu.save_json(path, done)
-        failed = sum(1 for r in results if r.get('error'))
+        failed = sum(1 for r in results if r and r.get('error'))
         if failed:
             logger.warning(f"        {failed} slides could not be read (rerun to retry them)")
         return results
@@ -1116,10 +1193,39 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
         if self.names:
             names_txt = ("The chairs and talks of this session (use these spellings silently, and name the presenter of a talk as the one "
                          "who answers questions about it): " + '; '.join(self.names) + ".\n")
-        prompt = self.QA_PROMPT.format(what=what, session=session, who=who, text=text[:40000], names=names_txt)
-        reply, _ = self._call([{"type": "text", "text": prompt}], (4096, 8192), model=self.SUMMARY_MODEL)
-        reply = reply.strip()
-        return '' if not reply or reply.lower().startswith('nothing substantive') else reply
+        # a long discussion goes in parts split between speaker turns, so that neither the input nor the reply is cut off;
+        # a part whose reply still comes back cut off is done again in halves
+        replies, todo = [], self._split_text(text, self.QA_PART_CHARS)
+        while todo:
+            part = todo.pop(0)
+            prompt = self.QA_PROMPT.format(what=what, session=session, who=who, text=part, names=names_txt)
+            reply, complete = self._call([{"type": "text", "text": prompt}], (4096, 8192), model=self.SUMMARY_MODEL)
+            halves = self._split_text(part, len(part) // 2 + 1) if not complete and len(part) > 4000 else []
+            if len(halves) > 1:
+                todo[:0] = halves
+                continue
+            reply = reply.strip()
+            if reply and not reply.lower().startswith('nothing substantive'):
+                replies.append(reply)
+        return '\n\n'.join(replies)
+
+    QA_PART_CHARS = 24000
+
+    @staticmethod
+    def _split_text(text: str, limit: int) -> List[str]:
+        """Text cut into parts of at most about `limit` characters, between lines (speaker turns), else between sentences."""
+        if len(text) <= limit:
+            return [text]
+        units = text.split('\n') if text.count('\n') >= 2 else re.split(r'(?<=[.!?])\s+', text)
+        sep = '\n' if text.count('\n') >= 2 else ' '
+        parts, cur = [], ''
+        for u in units:
+            if cur and len(cur) + len(u) + 1 > limit:
+                parts.append(cur)
+                cur = u
+            else:
+                cur = f"{cur}{sep}{u}" if cur else u
+        return parts + ([cur] if cur else [])
 
     def identify_talk(self, talk: Dict[str, Any], readings: List[Dict[str, Any]], slide_idx: List[int],
                       segments: List[Dict[str, Any]], start: float) -> Dict[str, Any]:
@@ -1155,7 +1261,7 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             names_txt = ("For spelling only (the transcript may mishear names), the chairs and talks of this session are: " + '; '.join(names) +
                          ". Use these spellings silently: do not mention the list, the transcript's misspellings, or facts that "
                          "are only in the list.\n")
-        prompt = self.SECTION_PROMPT.format(what=what, session=session, who=who, text=text[:40000], length=length, names=names_txt)
+        prompt = self.SECTION_PROMPT.format(what=what, session=session, who=who, text=text[:150000], length=length, names=names_txt)
         reply, _ = self._call([{"type": "text", "text": prompt}], (2048, 4096), model=self.SUMMARY_MODEL)
         reply = reply.strip()
         return '' if not reply or reply.lower().startswith('nothing substantive') else reply
@@ -1243,6 +1349,26 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             doc.save(str(path), deflate=True)
         doc.close()
 
+    TITLES = r'(?:prof(?:essor)?\.?\s*(?:dr\.?)?|dr\.?|mr\.?|mrs\.?|ms\.?|sir)'
+    DEGREES = r'(?:m\.?d\.?|ph\.?d\.?|mph|msc|m\.?sc\.?|mba|bsc|fasco|facp|frcp|frcpc|frcpath|fmedsci|dvm|pharmd|rn|mpe)'
+
+    @classmethod
+    def clean_name(cls, name: str) -> str:
+        """A speaker's name as a person's name: titles in front ("Prof.dr.", "Dr.") and degrees behind (", MD, PhD", "M.D") removed,
+        and a surname the slide writes in capitals ("AMBROGIO") written as a name ("Ambrogio")."""
+        n = re.sub(r'\s+', ' ', name or '').strip()
+        n = re.sub(rf'^(?:{cls.TITLES}\s+)+', '', n, flags=re.I)
+        while True:
+            m = re.sub(rf'(?:,?\s+{cls.DEGREES}\.?)$', '', n, flags=re.I).strip(' ,')
+            if m == n:
+                break
+            n = m
+        def word(w: str) -> str:
+            if len(w) > 2 and w.isupper() and w.isalpha():
+                return '-'.join(p.capitalize() for p in w.split('-'))
+            return w
+        return ' '.join(word(w) for w in n.split()) or name
+
     def talk_filename(self, number: int, talk: Dict[str, Any]) -> str:
         speaker = (talk.get('speaker') or 'Unknown').split(',')[0]
         surname = re.sub(r'^(Dr\.?|Prof\.?|Professor)\s+', '', speaker).split()[-1] if speaker.split() else 'Unknown'
@@ -1262,6 +1388,8 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
         if not abstract:
             # no abstract to name the talk: take the title, speaker and co-authors from its title slide
             talk = self.identify_talk(talk, readings, slide_idx, segments, start)
+        if talk.get('speaker'):
+            talk = dict(talk, speaker=self.clean_name(talk['speaker']))
         name = self.talk_filename(number, talk)
 
         # introduction: speech in the talk part before its first slide; Q&A: the qa parts, as speaker turns
@@ -1277,6 +1405,22 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
         numbers = list(range(1, len(slide_idx) + 1))
         summary, takeaways = self._summary(talk, session_title, talk_readings, numbers, intro, qa, abstract)
 
+        # quality: what was written from the speech is checked against the transcript, apart from what was read off the slides or
+        # the book (its sources); statements found unsupported are corrected, and the correction is kept only if a second check
+        # confirms it. A weak transcript is reported on its own (transcript_confidence), not blamed on the note.
+        sources = [f"ABSTRACT: {abstract['title']}\n{abstract['abstract_text']}"] if abstract and abstract.get('abstract_text') else []
+        sources += [f"Slide {n}: {r.get('text') or ''}\n{r.get('visual') or ''}".strip() for n, r in zip(numbers, talk_readings)]
+        texts = {k: no_dashes(v) for k, v in (('summary', summary), ('intro', intro), ('qa', qa), ('takeaways', takeaways)) if v}
+        for n, r in zip(numbers, talk_readings):
+            for k in ('key_point', 'spoken'):
+                if r.get(k):
+                    texts[f"{k}:{n}"] = no_dashes(r[k])
+        quality, texts = self.check_and_correct(work, name, vu.text_between(segments, start, end), texts, no_dashes('\n'.join(sources)))
+        summary, intro, qa, takeaways = (texts.get(k, '') for k in ('summary', 'intro', 'qa', 'takeaways'))
+        # corrected copies: the cached slide readings stay as read
+        talk_readings = [dict(r, **{k: texts[f"{k}:{n}"] for k in ('key_point', 'spoken') if f"{k}:{n}" in texts})
+                         for n, r in zip(numbers, talk_readings)]
+
         # the PDF: each slide, followed by the frames of a video or animation playing on it
         pdf_name = f"{name}.pdf"
         pdf_pages, page_of = [], {}
@@ -1285,14 +1429,14 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             pdf_pages.append(pages[i])
             pdf_pages += [p for p in (self.key_frame_path(pages[i].parent.parent, slides[i], k) for k in range(len(slides[i].key_times)))
                           if p.exists()]
-        self.write_pdf(pdf_pages, out / pdf_name)
+        self.write_pdf(pdf_pages, self.pdf_dir(out) / pdf_name)
 
         body = []
         body.append(f"# {talk.get('title') or 'Untitled talk'}\n")
         body.append(f"**Speaker**: {talk.get('speaker') or 'not identified'}" + (f", {talk['affiliation']}" if talk.get('affiliation') else ''))
         body.append(f"\n**Session**: {session_title}")
         body.append(f"\n**Recording**: {video.name}, {vu.fmt_time(start)} to {vu.fmt_time(end)}")
-        body.append(f"\n**Slides**: [[{pdf_name}]] ({len(slide_idx)} slides)")
+        body.append(f"\n**Slides**: {pdf_name} ({len(slide_idx)} slides), in the slides folder under {self.slides_folder(out)}")
         if talk.get('coauthors') and not abstract:
             body.append(f"\n**Co-authors (title slide)**: {', '.join(talk['coauthors'])}")
         if abstract:
@@ -1331,12 +1475,9 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             body += ['## Key Takeaways\n', takeaways + '\n', '---\n']
         body.append("*Slides were taken from the session recording; slide text and figure descriptions are read by a vision model. "
                     "\"What was said\", the introduction and the Q&A are model summaries of an automatic local transcript "
-                    "([[transcript]]), not the speaker's exact words.*\n")
+                    "(transcript.md in this folder), not the speaker's exact words.*\n")
         body_text = no_dashes('\n'.join(body))
 
-        # quality: how much of what was said the note keeps, what it says that the talk does not, and how sure the speech
-        # recogniser was (a weak transcript is reported on its own, not blamed on the note)
-        quality = self.check_note(work, name, vu.text_between(segments, start, end), body_text)
         heard = vu.confidence(segments, start, end)
 
         md = ['---']
@@ -1353,13 +1494,15 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
         md.append(f"end_time: \"{vu.fmt_time(end)}\"")
         md.append(f"num_slides: {len(slide_idx)}")
         md.append(f"abstract_number: {abstract['number'] if abstract else 'none'}")
-        md.append(f"slides_pdf: {_yaml(pdf_name)}")
+        md.append(f"slides_pdf: {_yaml(self.slides_folder(out) + '/' + pdf_name)}")
         md.append(f"processing_date: {datetime.now().strftime('%Y-%m-%d')}")
         md.append(f"vision_model: {self.VISION_MODEL}")
         md.append(f"whisper_model: {self.whisper_model}")
         if quality:
             md.append(f"note_completeness: {quality['completeness']}")
             md.append(f"unsupported_statements: {quality['unsupported']}")
+            if quality.get('corrected'):
+                md.append(f"corrected_statements: {quality['corrected']}")
         if heard is not None:
             md.append(f"transcript_confidence: {heard}")
         unread = [n for n, r in zip(numbers, talk_readings) if r.get('error')]
@@ -1377,30 +1520,166 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
         text = re.sub(r'\s+', ' ', re.sub(r'^[#*\- ]+', '', summary or '', flags=re.M)).strip()
         return ' '.join(re.split(r'(?<=[.!?])\s+(?=[A-Z])', text)[:sentences])
 
-    def check_note(self, work: Path, name: str, transcript: str, note: str) -> Optional[Dict[str, Any]]:
-        """The note checked against the talk's transcript by the summary model, for any subject: the key points of what was said
-        and whether the note gives each (misheard words judged by meaning, slide text that was never spoken not counted), and the
-        note's statements that neither the speech nor the slides support. Returns {completeness, unsupported, key_points, missing,
-        unsupported_list}, cached in the work folder by the note's and transcript's content; None when the check fails."""
+    PROBLEMS = ('not said', 'stronger', 'different')
+    CORRECTION_ROUNDS = 2
+    SECTIONS = (('summary', 'EXECUTIVE SUMMARY'), ('intro', 'INTRODUCTION'))
+    CLOSING = (('qa', 'Q&A'), ('takeaways', 'KEY TAKEAWAYS'))
+
+    @classmethod
+    def checked_text(cls, texts: Dict[str, str]) -> str:
+        """The parts of a note written from the speech, in note order, as the check and the correction see them."""
+        slides = sorted({int(k.split(':')[1]) for k in texts if ':' in k})
+        out = [f"{head}:\n{texts[k]}" for k, head in cls.SECTIONS if texts.get(k)]
+        out += [f"Slide {n}: " + ' '.join(f"{label}: {texts[f'{k}:{n}']}" for k, label in (('key_point', 'Key point'), ('spoken', 'What was said'))
+                                          if texts.get(f'{k}:{n}')) for n in slides]
+        out += [f"{head}:\n{texts[k]}" for k, head in cls.CLOSING if texts.get(k)]
+        return '\n'.join(out)
+
+    @staticmethod
+    def locate(claim: str, texts: Dict[str, str]) -> str:
+        """The note's sentence a (loosely quoted) claim is about: the sentence sharing the most words with it (Jaccard overlap of
+        words of three or more characters); empty when no sentence shares enough."""
+        words = lambda t: set(re.findall(r'[a-z0-9][a-z0-9-]{2,}', t.lower()))
+        c = words(claim)
+        best, score = '', 0.0
+        for text in texts.values():
+            for s in re.split(r'(?<=[.!?])\s+|\n+', text):
+                w = words(s)
+                if len(s.split()) >= 4 and c and w:
+                    j = len(c & w) / len(c | w)
+                    if j > score:
+                        best, score = s.strip(), j
+        return best if score >= 0.2 else ''
+
+    @staticmethod
+    def apply_edits(texts: Dict[str, str], edits: List[Dict[str, Any]]) -> Tuple[Dict[str, str], List[Dict[str, str]]]:
+        """The edits applied to the note's parts: each only where its text occurs exactly once in the whole note, so an edit can
+        never land in the wrong place. Returns (new parts, the edits applied)."""
+        new, applied = dict(texts), []
+        for e in edits or []:
+            if not isinstance(e, dict):
+                continue
+            find, repl = str(e.get('find') or '').strip(), no_dashes(str(e.get('replace') or '').strip())
+            if len(find) < 12 or find == repl:
+                continue
+            hits = [k for k, v in new.items() if find in v]
+            if len(hits) != 1 or new[hits[0]].count(find) != 1:
+                continue
+            text = new[hits[0]].replace(find, repl)
+            new[hits[0]] = re.sub(r'[ \t]{2,}', ' ', re.sub(r'[ \t]+([.,;:])', r'\1', text)).strip()
+            applied.append({'find': find, 'replace': repl})
+        return new, applied
+
+    @staticmethod
+    def _touches(sentence: str, written: str) -> bool:
+        """Whether a sentence a finding is about is (part of) text an edit wrote."""
+        if not sentence or not written:
+            return False
+        if sentence in written or written in sentence:
+            return True
+        words = lambda t: set(re.findall(r'[a-z0-9][a-z0-9-]{2,}', t.lower()))
+        a, b = words(sentence), words(written)
+        return bool(a and b) and len(a & b) / len(a | b) >= 0.5
+
+    def check_and_correct(self, work: Optional[Path], name: str, transcript: str, texts: Dict[str, str],
+                          sources: str) -> Tuple[Optional[Dict[str, Any]], Dict[str, str]]:
+        """The note checked; when the check finds unsupported statements, the summary model proposes the smallest edits that make
+        them say what the transcript or sources say, the edits are applied where they match exactly, and the edited note is
+        checked again. Each edit is confirmed by that recheck: an edit whose new text the recheck still flags is dropped (the
+        statement stays as written), the others are kept, and the round as a whole is dropped if the note lost completeness.
+        Findings the recheck makes elsewhere, in text no edit touched, are not held against the edits (the check finds a
+        somewhat different set each time); they go to the next round. Returns (quality, note parts)."""
+        first = self.check_note(work, f"{name}#draft", transcript, self.checked_text(texts), sources)
+        quality, total = first, 0
+        for r in range(1, self.CORRECTION_ROUNDS + 1):
+            if not quality or not quality.get('findings'):
+                break
+            # the check quotes a claim loosely: give the correction the note's own sentence that the claim is about, to copy from
+            findings = [dict(f, note_text=self.locate(f['claim'], texts)) for f in quality['findings']]
+            edits = self.correction_edits(work, f"{name}#edits{r}", transcript, sources, self.checked_text(texts), findings)
+            fixed, applied = self.apply_edits(texts, edits)
+            if not applied:
+                break
+            again = self.check_note(work, f"{name}#check{r}", transcript, self.checked_text(fixed), sources)
+            if not again:
+                break
+            flagged = [e for e in applied if any(self._touches(self.locate(f['claim'], fixed), e['replace']) for f in again['findings'])]
+            kept = [e for e in applied if e not in flagged]
+            if not kept:
+                logger.info(f"        {name}: round {r}, the recheck still flags every edit; the note stays as it was")
+                break
+            if flagged:
+                # only the confirmed edits, on the note as it was, and its numbers from a check of exactly that text
+                fixed, kept = self.apply_edits(texts, kept)
+                again = self.check_note(work, f"{name}#check{r}b", transcript, self.checked_text(fixed), sources)
+                if not again:
+                    break
+            # the check lists its key points afresh each time: a difference of one key point in completeness is noise, not a loss
+            margin = 1 / max(quality['key_points'], 1) + 1e-9
+            if again['completeness'] < quality['completeness'] - margin:
+                logger.info(f"        {name}: round {r} lost completeness ({quality['completeness']} -> {again['completeness']}); dropped")
+                break
+            logger.info(f"        {name}: round {r}, {len(kept)} statements corrected ({len(flagged)} edits dropped), "
+                        f"unsupported {quality['unsupported']} -> {again['unsupported']}")
+            texts, quality, total = fixed, again, total + len(kept)
+        if total:
+            quality = dict(quality, corrected=total, unsupported_before=first['unsupported'])
+        return quality, texts
+
+    def correction_edits(self, work: Optional[Path], name: str, transcript: str, sources: str, note: str,
+                         findings: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+        """The model's edits for a note's findings (cached in quality.json by content)."""
+        listed = json.dumps(findings, ensure_ascii=False, indent=1)
+        key = hashlib.sha1('\n'.join((self.CORRECT_PROMPT, transcript, sources, note, listed)).encode('utf-8')).hexdigest()[:16]
+        path = work / 'quality.json' if work else None
+        cache = json.loads(path.read_text(encoding='utf-8')) if path and path.exists() else {}
+        entry = cache.get(name, {})
+        if entry.get('key') == key:
+            return entry.get('edits', [])
+        prompt = self.CORRECT_PROMPT.format(transcript=transcript[:120000], sources=sources[:200000] or '(none)', note=note[:120000],
+                                            findings=listed)
+        reply, _ = self._call([{"type": "text", "text": prompt}], (4096, 8192), model=self.SUMMARY_MODEL)
+        found = _parse_json(reply) if reply else None
+        edits = found.get('edits') if isinstance(found, dict) and isinstance(found.get('edits'), list) else []
+        if path:
+            cache = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+            cache[name] = {'key': key, 'edits': edits}
+            vu.save_json(path, cache)
+        return edits
+
+    def check_note(self, work: Path, name: str, transcript: str, note: str, sources: str = '') -> Optional[Dict[str, Any]]:
+        """The note checked by the summary model, for any subject. `note` is what was written from the speech (introduction,
+        what was said, Q&A, summary, takeaways); `sources` is what it may also draw on and is not checked (slide readings, the
+        abstract). Gives the key points of what was said and whether the note or sources give each (misheard words judged by
+        meaning), and the note's statements neither the transcript nor the sources support, each with its problem. Returns
+        {completeness, unsupported, key_points, missing, unsupported_list}, cached in the work folder by content; None on failure."""
         if len(transcript.split()) < 50:
             return None
-        key = hashlib.sha1((transcript + '\n' + note).encode('utf-8')).hexdigest()[:16]
+        key = hashlib.sha1('\n'.join((self.QUALITY_PROMPT, transcript, sources, note)).encode('utf-8')).hexdigest()[:16]
         path = work / 'quality.json' if work else None
         cache = json.loads(path.read_text(encoding='utf-8')) if path and path.exists() else {}
         if cache.get(name, {}).get('key') == key:
             return cache[name]
-        prompt = self.QUALITY_PROMPT.format(transcript=transcript[:60000], note=note[:80000])
-        reply, _ = self._call([{"type": "text", "text": prompt}], (4096, 8192), model=self.SUMMARY_MODEL)
-        found = _parse_json(reply) if reply else None
-        if not isinstance(found, dict) or not isinstance(found.get('key_points'), list) or not found['key_points']:
-            return None
-        points = [p for p in found['key_points'] if isinstance(p, dict) and p.get('point')]
+        prompt = self.QUALITY_PROMPT.format(transcript=transcript[:120000], sources=sources[:200000] or '(none)', note=note[:120000])
+        points = []
+        for attempt in range(2):          # a reply that cannot be used (no JSON, no key points) is asked for once more
+            reply, _ = self._call([{"type": "text", "text": prompt}], (4096, 8192), model=self.SUMMARY_MODEL)
+            found = _parse_json(reply) if reply else None
+            if isinstance(found, dict) and isinstance(found.get('key_points'), list):
+                points = [p for p in found['key_points'] if isinstance(p, dict) and p.get('point')]
+            if points:
+                break
         if not points:
+            logger.warning(f"        note check of {name} failed twice: no quality scores for this note")
             return None
         missing = [p['point'] for p in points if not p.get('in_note')]
-        unsupported = [u for u in (found.get('unsupported') or []) if isinstance(u, str) and u.strip()]
+        # a finding counts only with the note's words and a problem named after the evidence was written down ("none" does not count)
+        findings = [{k: str(u.get(k) or '').strip() for k in ('claim', 'problem', 'transcript', 'sources')}
+                    for u in (found.get('unsupported') or [])
+                    if isinstance(u, dict) and str(u.get('claim') or '').strip() and u.get('problem') in self.PROBLEMS]
+        unsupported = [f"{u['claim']} ({u['problem']}" + (f"; said: {u['transcript']})" if u['transcript'] else ')') for u in findings]
         result = {'key': key, 'completeness': round(1 - len(missing) / len(points), 2), 'unsupported': len(unsupported),
-                  'key_points': len(points), 'missing': missing, 'unsupported_list': unsupported}
+                  'key_points': len(points), 'missing': missing, 'unsupported_list': unsupported, 'findings': findings}
         if path:
             cache[name] = result
             vu.save_json(path, cache)
@@ -1430,9 +1709,8 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
         md.append('\n## Panelists and their talks\n')
         for t in panelists:
             who = t['speaker'] + (f" ({t['affiliation']})" if t.get('affiliation') else '')
-            link_title = (t['title'] or 'untitled').replace('|', '/')
             md.append(f"### {who}\n")
-            md.append(f"**Talk**: [[{t['name']}\\|{link_title}]]\n")
+            md.append(f"**Talk**: {t['title'] or 'untitled'} (note {t['name']}.md in this folder)\n")
             if t.get('summary'):
                 md.append(t['summary'] + '\n')
         if summary:
@@ -1455,7 +1733,7 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
                     continue
                 name, gist = self.write_panel(out, video, seg, p, talks, pairs, len(talks) + len(panels) + 1)
                 panels.append(name)
-                summary = (gist + '\n\n' if gist else '') + f"The panelists, their talks and every question and answer: [[{name}\\|Panel discussion]]"
+                summary = (gist + '\n\n' if gist else '') + f"The panelists, their talks and every question and answer: note {name}.md in this folder"
             elif p['type'] == 'moderation':
                 text = vu.text_between(segments, p['start'], p['end'])
                 summary = self._summarise_section('remarks by the session chair or moderator', text, title, length='1 short paragraph',
@@ -1477,7 +1755,7 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
         for t in talks:
             q, c = t.get('quality'), t.get('confidence')
             md.append(f"| {t['number']} | {vu.fmt_time(t['start'])} | {t['speaker'] or 'not identified'} | "
-                      f"[[{t['name']}\\|{(t['title'] or 'untitled').replace('|', '/')}]] | {t['slides']} | {t['abstract'] or ''} | "
+                      f"{(t['title'] or 'untitled').replace('|', '/')} (note {t['name']}.md) | {t['slides']} | {t['abstract'] or ''} | "
                       f"{format(q['completeness'], '.0%') if q else ''} | {format(c, '.0%') if c is not None else ''} |")
         md.append('')
         for p, summary in other:
@@ -1563,8 +1841,11 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             if not inside and talk_parts:
                 inside = [min(talk_parts, key=lambda p: min(abs(p['start'] - mid), abs(p['end'] - mid)))]
             if inside:
-                m = dict(talks_meta[inside[0]['talk']])
-                m['_n'] = inside[0]['talk']
+                n = inside[0]['talk']
+                m = dict(talks_meta[n])
+                m['_n'] = n
+                own = [p for p in talk_parts if p['talk'] == n]
+                m['_within'] = (min(p['start'] for p in own), max(p['end'] for p in own))
                 talk_of[s.index] = m
         return talks_meta, talk_of
 
@@ -1608,11 +1889,17 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             # notes of an earlier run whose talks or titles changed would sit beside the new ones, and the session folder holds
             # only the notes, their PDFs and the transcript (contact sheets of earlier runs go): remove the rest
             keep = {w['name'] for w in written} | set(panels)
-            for old in list(out.glob('[0-9][0-9]_*.md')) + list(out.glob('[0-9][0-9]_*.pdf')):
+            for old in list(out.glob('[0-9][0-9]_*.md')) + list(self.pdf_dir(out).glob('[0-9][0-9]_*.pdf')):
                 if old.stem not in keep and not old.name.startswith('00_'):
                     old.unlink(missing_ok=True)
-            for old in list(out.glob('_debug_slides_*.jpg')) + list(out.glob('*.segments.json')):
+            for old in list(out.glob('_debug_slides_*.jpg')) + list(out.glob('*.segments.json')) + list(out.glob('*.pdf')):
                 old.unlink(missing_ok=True)
+            # and the quality checks of notes that no longer exist (a note's draft check and corrections are "<name>#...")
+            qpath = work / 'quality.json'
+            if qpath.exists():
+                checks = json.loads(qpath.read_text(encoding='utf-8'))
+                if {k.split('#')[0] for k in checks} - keep:
+                    vu.save_json(qpath, {k: v for k, v in checks.items() if k.split('#')[0] in keep})
             if self.debug:
                 self.write_debug(work, out, slides, pages, talk_of)
             self._log(video, info, len(slides), len(written), 'OK', time.time() - t_start)

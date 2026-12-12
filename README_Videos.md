@@ -4,6 +4,22 @@ Turns recorded conference sessions into slide decks and notes. The recordings sh
 picture-in-picture inset and, at times, a camera shot of the stage only. One video usually holds a whole session: several talks by
 different speakers, with the chair's introductions, Q&A and sometimes a panel.
 
+The notes and the slide PDFs go to two folder trees of the same shape, so the PDFs can be uploaded on their own (for example to the
+conference SharePoint):
+
+```
+output_videos/
+  notes/<Day>/<Session>/    00_Session_Overview.md, the talk notes, the panel note, transcript.md
+  slides/<Day>/<Session>/   the talk PDFs
+  _work/<Day>/<Session>/    the cache
+```
+
+The notes name other files by file name and folder, not by wikilinks: a talk note gives its PDF as
+"01_Sahin_Immunotherapy_Innovations.pdf (63 slides), in the slides folder under Day3/Michel Clavel Lecture Immunotherapy Innovations"
+(and as `slides_pdf` in the front matter), and the overview and panel notes name the talk notes, which sit in the same folder. A session
+written in the earlier layout (notes and PDFs together in `output_videos/<Day>/<Session>/`) is moved into the two trees the next time the
+pipeline sees it, also when it skips the session as done.
+
 For every talk in a video the pipeline writes:
 
 - **`NN_Speaker_Title.pdf`**: the talk's slides. Only the slide area is kept (no speaker inset, no stage shots), one page per slide in
@@ -16,15 +32,16 @@ For every talk in a video the pipeline writes:
 And per session:
 
 - **`00_Session_Overview.md`**: session title, chairs, a table of the talks (time, speaker, title, slides, abstract number, note
-  completeness, transcript confidence, links to the notes), the moderation summaries, and a short summary of the panel discussion with
-  a link to its note.
-- **`NN_Panel_discussion_<session>.md`** (only when the session has a panel): the panelists with their affiliation, a link to their talk
-  and a few sentences on it, so the discussion reads on its own; a summary of the discussion; every question with who asked and who
+  completeness, transcript confidence, the file name of each note), the moderation summaries, and a short summary of the panel
+  discussion with the file name of its note.
+- **`NN_Panel_discussion_<session>.md`** (only when the session has a panel): the panelists with their affiliation, their talk and its
+  note's file name, and a few sentences on it, so the discussion reads on its own; a summary of the discussion; every question with who asked and who
   answered.
 - **`transcript.md`**: the full transcript with a time stamp about every 30 seconds.
 
 Everything else (talk segmentation, slide readings, transcripts, voice prints, the note checks, contact sheets) stays in the work cache
-(`output_videos/_work/<Day>/<session>/`), so the session folder holds only the notes, their PDFs and the transcript.
+(`output_videos/_work/<Day>/<session>/`), so a session's notes folder holds only the notes and the transcript, and its slides folder
+only the PDFs.
 
 ## Quick Start
 
@@ -41,7 +58,7 @@ python video_pipeline.py --input "C:\...\Presentations" --single "C:\...\Present
     --abstract-book "C:\...\ENA 2026_Abstract Book.pdf" --debug
 ```
 
-Output goes to `output_videos/<Day>/<Session>/`. Give `--input` together with `--single` so the day folder is kept in the output path.
+Output goes to `output_videos/notes/<Day>/<Session>/` and `output_videos/slides/<Day>/<Session>/`. Give `--input` together with `--single` so the day folder is kept in the output path.
 
 ## Command-Line Interface
 
@@ -107,10 +124,14 @@ recognised again without the slide terms.
 
 The speech for a slide is the transcript while the slide was on screen (all its visits), cut at sentence ends using the word time
 stamps (a sentence belongs to the slide on screen when it starts, so a sentence begun just before a slide change goes to the new slide),
-and extended into a short camera shot right after it.
+and extended into a short camera shot right after it. It never runs past its own talk and Q&A, so the chair's thanks and the
+introduction of the next speaker stay out of a talk's first and last slides.
 The vision call reads the slide and summarises that speech in the same reply ("SPOKEN"), so the summary can refer to what the slide shows.
 "What was said" keeps every fact the speaker added beyond the slide: each number, sample size, dose, comparison, drug, trial, reason,
-caveat and opinion, spelled as the slide spells it.
+caveat and opinion, spelled as the slide spells it. It adds nothing from the model's own knowledge (no background, no explanation, no
+naming of what a misheard word means unless the slide prints it) and keeps the speaker's qualifiers ("early", "may", "needs validation").
+The executive summary and key takeaways follow the same rule: results with their context, as strongly as the speaker put them, and
+facts only the abstract gives are introduced as such.
 
 - **Dense slides** (over 180 OCR words) are sent enlarged (2576 px) so their small print can be read. The numbers the OCR text holds
   that the reading lacks are listed in the cache (`ocr_numbers_missing`) for checking; they are mostly axis ticks and OCR misreads.
@@ -122,7 +143,9 @@ Speech before a talk's first slide is summarised as its **Introduction**, and th
 (and the moderation and panel summaries) use the smaller summary model (`SUMMARY_MODEL`, Haiku by default) and get the chairs' and speakers'
 names from the talk segmentation, so that names the transcript mishears are spelled right. The Q&A, panel and moderation text is
 labelled by voice (each sentence's speaker matched to the presenters' voice prints, the chair, or "another speaker"), so the Q&A comes as
-question and answer pairs with who asked and who answered. A slide shown while the chair speaks (a session
+question and answer pairs with who asked and who answered. A long Q&A or panel is sent in parts split between speaker turns, and a
+part whose reply comes back cut off is done again in halves, so no answer is lost. The summary model is called without extended
+thinking: its tasks need none, and on long talks the thinking used up the reply limit. A slide shown while the chair speaks (a session
 agenda, a sponsor slide) is listed in the session overview, not in a talk.
 
 ### Abstract book
@@ -139,11 +162,28 @@ title and co-authors are read from the title slide reading by the summary model.
 Each talk note records two checks in its front matter (also columns in the session overview), kept apart so that a weak transcript is
 not blamed on the note:
 
-- **`note_completeness`**: after the note is written, the summary model reads it next to the talk's transcript, lists the key points
-  of what was said (findings, numbers, arguments, examples, recommendations, conclusions) and checks each against the note. Misheard
-  words are judged by meaning ("CTA4" is CTLA-4), slide text the speaker never talked about is not counted, and it works for a talk on
-  any subject. **`unsupported_statements`** counts statements in the note that neither the speech nor the slides support. The missed
-  points and the unsupported statements are listed in `quality.json` in the work cache. The check costs about one cent per talk.
+- **`note_completeness`**: after the note is written, the summary model reads the talk's transcript, lists the key points of what was
+  said (findings, numbers, arguments, examples, recommendations, conclusions) and checks each against the note. Misheard words are
+  judged by meaning ("CTA4" is CTLA-4), slide text the speaker never talked about is not counted, and it works for a talk on any
+  subject.
+- **`unsupported_statements`**: the check is given what was written from the speech (introduction, what was said, Q&A, summary,
+  takeaways) apart from its sources (the slide readings and the abstract), which are not checked. For each doubtful statement it
+  first writes what the transcript and the sources say about it, then judges it: supported (not counted), not said, stronger than
+  said (a dropped hedge, a subgroup made the whole, a question made a conclusion) or different. A number printed on a slide supports
+  a statement even when the speaker did not say it aloud. In a test with three planted errors (a wrong number, a dropped hedge, an
+  added explanation) it found all three, with no false findings.
+- **Correction**: when the check finds unsupported statements, the summary model is given them with their evidence (what the
+  transcript and the sources say) and proposes the smallest edits that make the note say only that, as strongly as it was said: a
+  dropped qualifier put back, a generalisation narrowed, an added explanation removed, a number corrected. The check quotes claims
+  loosely, so each finding is given the note's own sentence it is about (the sentence sharing the most words with the claim) to copy
+  from. An edit is applied only where its text occurs exactly once in the note. The edited note is then checked again, and each
+  edit is judged by that recheck: an edit whose new text the recheck still flags is dropped (that statement stays as written), the
+  others are kept. Findings the recheck makes in text no edit touched are not held against the edits, because the check finds a
+  somewhat different set each time; they go to the next round. A round is dropped as a whole if the note lost completeness (beyond one
+  key point, the check's own noise). This runs for up to two rounds (`CORRECTION_ROUNDS`). `unsupported_statements` is the count after this step, and `corrected_statements` the number of
+  edits kept. In a test with three planted errors in a summary, all three were found and corrected, with completeness unchanged.
+- The missed points and the unsupported statements, each with what was said instead, the first check and the edits are listed in
+  `quality.json` in the work cache. Check and correction cost about two cents per talk.
 - **`transcript_confidence`**: the speech recogniser's mean confidence in the words of the talk (0 to 1). A low value means poor audio,
   a strong accent or crosstalk.
 
